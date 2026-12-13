@@ -28,3 +28,6 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+- SAVA chat calls Groq (openai/gpt-oss-120b) from a server function using the GROQ_API_KEY secret; why: the key stays off the browser.
+- SAVA memory is the last 10 messages in localStorage; why: the user asked for browser-only memory.
