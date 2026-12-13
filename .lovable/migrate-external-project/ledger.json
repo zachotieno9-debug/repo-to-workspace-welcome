@@ -1,0 +1,44 @@
+[
+  {
+    "capability": "Success Allies website design and public pages",
+    "source": "Uploaded code archive: src/App.tsx and src/components",
+    "outcome": "Preserve the source portal inside the existing TanStack Start shell",
+    "status": "in_progress",
+    "next_action": "Verify landing, about, privacy, membership, and sign-in views"
+  },
+  {
+    "capability": "Firebase authentication, Firestore data, roles, and existing records",
+    "source": "Uploaded code archive: src/lib/firebase*.ts and portalService.ts",
+    "outcome": "Preserve the existing provider and access rules without migrating or resetting data",
+    "status": "pending_verification",
+    "next_action": "Verify with an existing approved account; no record export was supplied"
+  },
+  {
+    "capability": "SAVA free-form Groq chat with ten-message browser memory and Clear Chat",
+    "source": "Uploaded code archive: src/components/SavaChatbot.tsx",
+    "outcome": "Replace preset/local-engine answers with server-side Groq openai/gpt-oss-120b conversations",
+    "status": "in_progress",
+    "next_action": "Implement and test chat, reload persistence, trimming, and clearing"
+  },
+  {
+    "capability": "Secretary SAVA minutes generation",
+    "source": "Uploaded code archive: SavaChatbot.tsx 13-step minutes interview",
+    "outcome": "Generate formal minutes through Groq from secretary-entered facts and retain draft/submit workflow",
+    "status": "in_progress",
+    "next_action": "Implement and exercise generation from the secretary SAVA panel"
+  },
+  {
+    "capability": "Groq credential",
+    "source": "Existing Lovable secret GROQ_API_KEY",
+    "outcome": "Keep the credential server-only; do not expose it through a VITE_ browser variable",
+    "status": "configured",
+    "next_action": "Publish after preview verification so the published app receives the same secret"
+  },
+  {
+    "capability": "Brand assets and home-screen metadata",
+    "source": "Uploaded code archive: public and index.html",
+    "outcome": "Preserve local logos, icons, fonts, and install metadata",
+    "status": "in_progress",
+    "next_action": "Verify asset loading and browser-tab icon"
+  }
+]
