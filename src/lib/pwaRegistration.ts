@@ -51,8 +51,9 @@ export async function registerPortalServiceWorker(): Promise<void> {
 
   try {
     const { registerSW } = await import("virtual:pwa-register");
-    const registration = await registerSW({ immediate: true });
-    if (!registration || !("caches" in window)) return;
+    await registerSW({ immediate: true });
+    if (!("serviceWorker" in navigator) || !("caches" in window)) return;
+    const registration = await navigator.serviceWorker.ready;
 
     const cacheName = `workbox-runtime-${registration.scope}`;
     const cache = await caches.open(cacheName);
