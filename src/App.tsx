@@ -7,6 +7,7 @@ import { LandingPage } from './components/LandingPage';
 import { OfflineBanner } from './components/PWAControls';
 import { clearNonStaticRuntimeStateOnLogout, usePWAInstall } from './hooks/usePWAInstall';
 import { importWithRetry, lazyWithRetry } from './lib/moduleLoader';
+import { registerPortalServiceWorker } from './lib/pwaRegistration';
 
 const loadAuthViewsModule = (allowReload = true) =>
   importWithRetry(() => import('./components/AuthViews'), 2, allowReload);
@@ -142,14 +143,7 @@ function PortalApp() {
   }, []);
 
   useEffect(() => {
-    // Register PWA Service Worker cleanly (static shell precache only)
-    import('virtual:pwa-register')
-      .then(({ registerSW }) => {
-        registerSW({ immediate: true });
-      })
-      .catch(() => {
-        // Ignore in dev or unsupported contexts
-      });
+    void registerPortalServiceWorker();
   }, []);
 
   useEffect(() => {

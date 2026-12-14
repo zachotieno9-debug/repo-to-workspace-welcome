@@ -1,6 +1,6 @@
 # Current work
 
-- [ ] Restore the uploaded Success Allies portal without changing its design or pages.
+- [x] Restore the uploaded Success Allies portal without changing its design or pages.
 - [ ] Replace SAVA preset chat answers with Groq `openai/gpt-oss-120b` through a server function.
 - [ ] Persist only the last 10 SAVA messages in browser localStorage and add Clear Chat.
 - [ ] Generate formal minutes with SAVA from the secretary's existing 13-step minutes panel.

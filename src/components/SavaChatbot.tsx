@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { GoogleGenAI } from '@google/genai';
+import { useServerFn } from '@tanstack/react-start';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -76,7 +76,15 @@ import {
   type MondayAttendancePhase,
   type NairobiClockState,
 } from '../lib/attendanceSchedule';
-import { formatFormalMinutes, formatWhatsAppMinutes } from '../lib/minutesGenerator';
+import { formatWhatsAppMinutes } from '../lib/minutesGenerator';
+import { askSava, generateSavaMinutes } from '../lib/sava.functions';
+import { auth } from '../lib/firebaseAuth';
+import {
+  clearSavaMemory,
+  readSavaMemory,
+  trimSavaMemory,
+  writeSavaMemory,
+} from '../lib/savaMemory';
 import {
   postContributionWithLedger,
   postStandaloneTransaction,
@@ -259,12 +267,16 @@ export function SavaChatbot({
   defaultOpen = false,
   onCloseRequest,
 }: SavaChatbotProps) {
+  const askSavaGroq = useServerFn(askSava);
+  const generateMinutesWithSava = useServerFn(generateSavaMinutes);
   const [open, setOpen] = useState(defaultOpen);
   const [activeTab, setActiveTab] = useState<ActivePanelTab>('chat');
   const [messages, setMessages] = useState<ChatMessageItem[]>(() => [
     makeWelcomeMessage(userAccount),
   ]);
   const [input, setInput] = useState('');
+  const [chatBusy, setChatBusy] = useState(false);
+  const [chatError, setChatError] = useState('');
   const [pdfBusyId, setPdfBusyId] = useState<string | null>(null);
   const [checkInBusyId, setCheckInBusyId] = useState<string | null>(null);
   const [histBusy, setHistBusy] = useState(false);
@@ -330,6 +342,7 @@ export function SavaChatbot({
   const [wizClosingPrayer, setWizClosingPrayer] = useState('');
   const [wizBusy, setWizBusy] = useState(false);
   const [wizError, setWizError] = useState('');
+  const [formattedWizardPreview, setFormattedWizardPreview] = useState('');
   const [wizSavedMinute, setWizSavedMinute] = useState<MinutesRecord | null>(null);
 
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
@@ -367,8 +380,29 @@ export function SavaChatbot({
     }
   }, [open, activeTab]);
 
+  useEffect(() => {
+    const restored = readSavaMemory(userAccount.uid);
+    setMessages([makeWelcomeMessage(userAccount), ...restored]);
+    setChatError('');
+    // A signed-in account change must load only that account's private browser memory.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userAccount.uid]);
+
+  const updateMessages = (
+    updater: (previous: ChatMessageItem[]) => ChatMessageItem[]
+  ) => {
+    setMessages((previous) => {
+      const next = updater(previous);
+      const retained = trimSavaMemory(next.filter((message) => message.id !== 'sava_welcome'));
+      writeSavaMemory(userAccount.uid, retained);
+      return [makeWelcomeMessage(userAccount), ...retained];
+    });
+  };
+
   const handleReset = () => {
+    clearSavaMemory(userAccount.uid);
     setMessages([makeWelcomeMessage(userAccount)]);
+    setChatError('');
     setActionNotice('');
     setActiveTab('chat');
   };
@@ -439,7 +473,7 @@ export function SavaChatbot({
         proposedPenaltyKes: expected.penaltyKes,
         notes: `Submitted via SAVA Monday check-in (${clockState.timeFormatted}).`,
       });
-      setMessages((prev) => [
+      updateMessages((prev) => [
         ...prev,
         {
           id: `checkin_ok_${Date.now()}`,
@@ -465,7 +499,7 @@ export function SavaChatbot({
     setActionNotice('');
     try {
       const res = await importHistoricalMinutesArchive(userAccount);
-      setMessages((prev) => [
+      updateMessages((prev) => [
         ...prev,
         {
           id: `hist_ok_${Date.now()}`,
@@ -490,7 +524,7 @@ export function SavaChatbot({
 
   const handleSend = async (rawText: string) => {
     const clean = rawText.trim();
-    if (!clean) return;
+    if (!clean || chatBusy) return;
 
     const userMsg: ChatMessageItem = {
       id: `u_${Date.now()}`,
@@ -498,12 +532,18 @@ export function SavaChatbot({
       text: clean,
       timestamp: nowTimeLabel(),
     };
+    const history = trimSavaMemory([
+      ...messages.filter((message) => message.id !== 'sava_welcome'),
+      userMsg,
+    ]);
 
-    setMessages((prev) => [...prev, userMsg]);
+    updateMessages((prev) => [...prev, userMsg]);
     setInput('');
     setActionNotice('');
+    setChatError('');
+    setChatBusy(true);
 
-    // First run local engine for structured UI triggers (wizards, navigation, statements)
+    // The local engine supplies only safe portal actions; Groq writes every answer.
     const result = runLocalSavaEngine({
       query: clean,
       userAccount,
@@ -529,11 +569,7 @@ export function SavaChatbot({
       noticeReceipts,
     });
 
-    let aiAnswer = result.answer;
     try {
-      const ai = new GoogleGenAI({
-        apiKey: (import.meta as any).env?.VITE_GEMINI_API_KEY || (window as any).__ENV__?.VITE_GEMINI_API_KEY || '',
-      });
       const summary = computeMemberFinancialSummary(
         userAccount.uid,
         transactions,
@@ -542,58 +578,95 @@ export function SavaChatbot({
         repayments,
         attendanceRecords
       );
-      const systemInstruction = `You are SAVA (Success Allies Virtual Assistant), an intelligent cooperative management AI for Success Allies Self-Help Group (SAVA) in Nairobi, Kenya.
-Group Rules: KSh 200 weekly contributions (25% growth, 75% savings), 3% monthly reducing balance loan interest, KSh 50 late penalty, KSh 100 absence penalty. Mondays meeting at 9:10 PM EAT.
-User: ${userAccount.displayName} (${userAccount.memberCode}) [Role: ${userAccount.role}].
-Summary: Savings KSh ${summary.individualSavingsBalanceKes}, Loans Owed KSh ${summary.outstandingLoanKes}, Fines Owed KSh ${summary.netFinesOwedKes}.
-Guide them warmly, help them with contributions, penalties, loans, or AllyMember app *334# payments.`;
+      const terms = Array.from(
+        new Set(clean.toLowerCase().match(/[a-z0-9]{4,}/g) || [])
+      );
+      const knowledge = approvedKbChunks
+        .map((chunk) => {
+          const haystack = `${chunk.docTitle} ${chunk.sectionTitle} ${chunk.keywords} ${chunk.content}`.toLowerCase();
+          const score = terms.reduce(
+            (total, term) => total + (haystack.includes(term) ? 1 : 0),
+            0
+          );
+          return { chunk, score };
+        })
+        .filter((item) => item.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 3)
+        .map(({ chunk }) => ({
+          source: `${chunk.docTitle} · ${chunk.sectionTitle}`,
+          content: chunk.content.slice(0, 2000),
+        }));
 
-      const chatHistory = messages.slice(-6).map((m) => `${m.role === 'user' ? 'User' : 'SAVA'}: ${m.text}`).join('\n');
-      const fullPrompt = `${chatHistory}\nUser: ${clean}\nSAVA:`;
+      const firebaseUser = auth.currentUser;
+      const token = firebaseUser ? await firebaseUser.getIdToken() : '';
+      if (!token) throw new Error('Your session has expired. Please sign in again.');
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.5-flash-lite',
-        contents: fullPrompt,
-        config: { systemInstruction },
+      const response = await askSavaGroq({
+        data: {
+          uid: userAccount.uid,
+          messages: history.map((message) => ({
+            role: message.role,
+            content: message.text,
+          })),
+          context: {
+            memberName: userAccount.displayName,
+            memberCode: userAccount.memberCode,
+            role: userAccount.role,
+            groupRules: `Weekly contribution KSh ${groupConfig.weeklyContributionKes}; growth ${groupConfig.growthPercentage}%; savings ${groupConfig.savingsPercentage}%; late penalty KSh ${groupConfig.latePenaltyKes}; absence penalty KSh ${groupConfig.absencePenaltyKes}; meetings ${groupConfig.meetingDay} at ${groupConfig.meetingTime}; loan eligibility ${groupConfig.loanEligibilityMonths} months; loan interest ${groupConfig.loanInterestRatePercent}% (${groupConfig.loanInterestPolicyNote}).`,
+            financialSummary: `Individual savings KSh ${summary.individualSavingsBalanceKes}; outstanding loans KSh ${summary.outstandingLoanKes}; net penalties owed KSh ${summary.netFinesOwedKes}.`,
+            knowledge,
+          },
+        },
+        headers: { Authorization: `Bearer ${token}` },
       });
-      if (response.text) {
-        aiAnswer = response.text;
+      if (response.error || !response.reply) {
+        throw new Error(response.error || "SAVA couldn't reply right now. Please try again.");
       }
-    } catch {
-      // Fallback to robust local SAVA engine
-    }
 
-    const contacts = resolveOfficialContactsForKey(result.recommendedOfficial, officialContacts);
+      const contacts = resolveOfficialContactsForKey(
+        result.recommendedOfficial,
+        officialContacts
+      );
+      const assistantMsg: ChatMessageItem = {
+        id: `a_${Date.now() + 1}`,
+        role: 'assistant',
+        text: response.reply,
+        timestamp: nowTimeLabel(),
+        status: 'answered',
+        citedSources:
+          knowledge.length > 0 ? knowledge.map((item) => item.source) : result.citedSources,
+        contacts,
+        recommendedOfficialKey: result.recommendedOfficial,
+        offerPdfStatement: result.offerPdfStatement,
+        offerUserManualPdf: result.offerUserManualPdf,
+        personalSummary: result.personalSummary,
+        matchingReceipts: result.matchingReceipts,
+        offerCheckInAction: result.offerCheckInAction,
+        navigationActions: result.navigationActions,
+        workflowTrigger: result.workflowTrigger,
+        questionContext: clean,
+      };
 
-    const assistantMsg: ChatMessageItem = {
-      id: `a_${Date.now() + 1}`,
-      role: 'assistant',
-      text: aiAnswer,
-      timestamp: nowTimeLabel(),
-      status: result.status,
-      citedSources: result.citedSources,
-      contacts,
-      recommendedOfficialKey: result.recommendedOfficial,
-      offerPdfStatement: result.offerPdfStatement,
-      offerUserManualPdf: result.offerUserManualPdf,
-      personalSummary: result.personalSummary,
-      matchingReceipts: result.matchingReceipts,
-      offerCheckInAction: result.offerCheckInAction,
-      navigationActions: result.navigationActions,
-      workflowTrigger: result.workflowTrigger,
-      questionContext: clean,
-    };
+      updateMessages((prev) => [...prev, assistantMsg]);
 
-    setMessages((prev) => [...prev, assistantMsg]);
-
-    if (result.workflowTrigger === 'start_mpesa_wizard' && isTreasurer) {
-      setActiveTab('mpesa');
-    } else if (result.workflowTrigger === 'start_reversal_wizard' && isTreasurer) {
-      setActiveTab('reversal');
-    } else if (result.workflowTrigger === 'start_minutes_wizard' && isSecretary) {
-      setActiveTab('minutes');
-    } else {
-      setActiveTab('chat');
+      if (result.workflowTrigger === 'start_mpesa_wizard' && isTreasurer) {
+        setActiveTab('mpesa');
+      } else if (result.workflowTrigger === 'start_reversal_wizard' && isTreasurer) {
+        setActiveTab('reversal');
+      } else if (result.workflowTrigger === 'start_minutes_wizard' && isSecretary) {
+        setActiveTab('minutes');
+      } else {
+        setActiveTab('chat');
+      }
+    } catch (error) {
+      setChatError(
+        error instanceof Error
+          ? error.message
+          : "SAVA couldn't reply right now. Please try again."
+      );
+    } finally {
+      setChatBusy(false);
     }
   };
 
@@ -601,7 +674,9 @@ Guide them warmly, help them with contributions, penalties, loans, or AllyMember
     const target = messages.find((m) => m.id === msgId);
     if (!target || target.feedback) return;
 
-    setMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, feedback: rating } : m)));
+    updateMessages((prev) =>
+      prev.map((m) => (m.id === msgId ? { ...m, feedback: rating } : m))
+    );
 
     try {
       await submitSavaFeedback({
@@ -868,25 +943,24 @@ Guide them warmly, help them with contributions, penalties, loans, or AllyMember
     return [pickedNames.join(', '), extra].filter(Boolean).join('; ');
   }, [approvedMembers, wizAttendeesText, wizSelectedAttUids]);
 
-  const formattedWizardPreview = useMemo(
-    () =>
-      formatFormalMinutes({
-        meetingNumber: wizMeetingNumber,
-        meetingTitle: wizTitle,
-        meetingDate: wizDate,
-        meetingTime: wizTime,
-        venue: wizVenue,
-        attendeesList: resolvedAttendeesList,
-        apologiesList: wizApologies,
-        openingPrayerBy: wizOpenPrayer,
-        agendaItems: wizAgenda,
-        discussionNotes: wizDiscussion,
-        resolutions: wizResolutions,
-        aob: wizAob,
-        closingNote: wizClosingNote,
-        closingPrayerBy: wizClosingPrayer,
-        authoredByName: userAccount.displayName,
-      }),
+  const wizardMinutesInput = useMemo(
+    () => ({
+      meetingNumber: wizMeetingNumber,
+      meetingTitle: wizTitle,
+      meetingDate: wizDate,
+      meetingTime: wizTime,
+      venue: wizVenue,
+      attendeesList: resolvedAttendeesList,
+      apologiesList: wizApologies,
+      openingPrayerBy: wizOpenPrayer,
+      agendaItems: wizAgenda,
+      discussionNotes: wizDiscussion,
+      resolutions: wizResolutions,
+      aob: wizAob,
+      closingNote: wizClosingNote,
+      closingPrayerBy: wizClosingPrayer,
+      authoredByName: userAccount.displayName,
+    }),
     [
       resolvedAttendeesList,
       userAccount.displayName,
@@ -905,6 +979,32 @@ Guide them warmly, help them with contributions, penalties, loans, or AllyMember
       wizVenue,
     ]
   );
+
+  const handleGenerateWizardMinutes = async () => {
+    if (!isSecretary || wizBusy) return;
+    setWizBusy(true);
+    setWizError('');
+    try {
+      const firebaseUser = auth.currentUser;
+      const token = firebaseUser ? await firebaseUser.getIdToken() : '';
+      if (!token) throw new Error('Your session has expired. Please sign in again.');
+      const response = await generateMinutesWithSava({
+        data: { uid: userAccount.uid, minutes: wizardMinutesInput },
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (response.error || !response.minutesText) {
+        throw new Error(response.error || 'SAVA could not format the minutes right now.');
+      }
+      setFormattedWizardPreview(response.minutesText);
+      setWizStep(13);
+    } catch (error) {
+      setWizError(
+        error instanceof Error ? error.message : 'SAVA could not format the minutes right now.'
+      );
+    } finally {
+      setWizBusy(false);
+    }
+  };
 
   const handleSaveWizardMinutes = async (targetStatus: 'draft' | 'submitted') => {
     if (!isSecretary || wizBusy) return;
@@ -1040,11 +1140,12 @@ Guide them warmly, help them with contributions, penalties, loans, or AllyMember
           <button
             type="button"
             onClick={handleReset}
-            aria-label="Clear conversation"
-            title="Clear conversation"
-            className="p-2 min-h-[38px] min-w-[38px] rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
+            aria-label="Clear Chat"
+            title="Clear Chat"
+            className="px-2 min-h-[38px] rounded-lg hover:bg-white/15 flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <RotateCcw className="w-4 h-4" />
+            <span className="text-[11px] font-semibold">Clear Chat</span>
           </button>
           <button
             type="button"
@@ -1676,10 +1777,11 @@ Guide them warmly, help them with contributions, penalties, loans, or AllyMember
             </div>
             <button
               type="button"
-              onClick={() => setWizStep(13)}
-              className="px-2.5 py-1 rounded-md border border-[#DCE5DC] dark:border-[#2A3D30] text-[11px] font-semibold cursor-pointer"
+              disabled={wizBusy}
+              onClick={() => void handleGenerateWizardMinutes()}
+              className="px-2.5 py-1 rounded-md border border-[#DCE5DC] dark:border-[#2A3D30] text-[11px] font-semibold cursor-pointer disabled:opacity-50"
             >
-              Preview
+              {wizBusy ? 'SAVA formatting…' : 'Preview'}
             </button>
           </div>
 
@@ -1861,17 +1963,31 @@ Guide them warmly, help them with contributions, penalties, loans, or AllyMember
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setWizStep((s) => Math.min(13, s + 1))}
-                    className="px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] text-[#4B5E52] dark:text-[#9DB0A2] font-semibold cursor-pointer"
+                    disabled={wizBusy}
+                    onClick={() => {
+                      if (wizStep === 12) void handleGenerateWizardMinutes();
+                      else setWizStep((s) => Math.min(13, s + 1));
+                    }}
+                    className="px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] text-[#4B5E52] dark:text-[#9DB0A2] font-semibold cursor-pointer disabled:opacity-50"
                   >
                     Skip
                   </button>
                   <button
                     type="button"
-                    onClick={() => setWizStep((s) => Math.min(13, s + 1))}
-                    className="inline-flex items-center gap-1 px-3.5 py-2 rounded-lg bg-[#0E6B38] text-white font-semibold cursor-pointer"
+                    disabled={wizBusy}
+                    onClick={() => {
+                      if (wizStep === 12) void handleGenerateWizardMinutes();
+                      else setWizStep((s) => Math.min(13, s + 1));
+                    }}
+                    className="inline-flex items-center gap-1 px-3.5 py-2 rounded-lg bg-[#0E6B38] text-white font-semibold cursor-pointer disabled:opacity-50"
                   >
-                    <span>{wizStep === 12 ? 'Preview Document' : 'Next'}</span>
+                    <span>
+                      {wizBusy && wizStep === 12
+                        ? 'SAVA formatting…'
+                        : wizStep === 12
+                          ? 'Preview with SAVA'
+                          : 'Next'}
+                    </span>
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                 </div>
@@ -1890,14 +2006,17 @@ Guide them warmly, help them with contributions, penalties, loans, or AllyMember
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  onClick={() => setWizStep(0)}
+                  onClick={() => {
+                    setFormattedWizardPreview('');
+                    setWizStep(0);
+                  }}
                   className="px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] font-semibold cursor-pointer"
                 >
                   Edit Steps
                 </button>
                 <button
                   type="button"
-                  disabled={wizBusy}
+                  disabled={wizBusy || !formattedWizardPreview}
                   onClick={() => void handleSaveWizardMinutes('draft')}
                   className="px-3 py-2 rounded-lg border border-[#0E6B38] text-[#0E6B38] dark:text-[#6EE7A0] font-semibold cursor-pointer disabled:opacity-50"
                 >
@@ -1905,7 +2024,7 @@ Guide them warmly, help them with contributions, penalties, loans, or AllyMember
                 </button>
                 <button
                   type="button"
-                  disabled={wizBusy}
+                  disabled={wizBusy || !formattedWizardPreview}
                   onClick={() => void handleSaveWizardMinutes('submitted')}
                   className="px-3.5 py-2 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold cursor-pointer disabled:opacity-50"
                 >
@@ -2171,6 +2290,18 @@ Guide them warmly, help them with contributions, penalties, loans, or AllyMember
               );
             })}
 
+            {chatBusy && (
+              <div role="status" className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] px-2">
+                SAVA is thinking…
+              </div>
+            )}
+
+            {chatError && (
+              <div role="alert" className="text-[11px] text-red-700 dark:text-red-300 px-2">
+                {chatError}
+              </div>
+            )}
+
             {actionNotice && (
               <div className="text-[11px] text-[#0E6B38] dark:text-[#6EE7A0] px-2">
                 {actionNotice}
@@ -2218,7 +2349,7 @@ Guide them warmly, help them with contributions, penalties, loans, or AllyMember
             />
             <button
               type="submit"
-              disabled={!input.trim()}
+              disabled={chatBusy || !input.trim()}
               aria-label="Send message to SAVA"
               className="px-3.5 py-2.5 min-h-[42px] min-w-[44px] rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] disabled:opacity-50 text-white flex items-center justify-center cursor-pointer transition-colors shrink-0"
             >
