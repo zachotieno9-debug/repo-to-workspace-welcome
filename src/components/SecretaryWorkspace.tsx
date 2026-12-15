@@ -396,26 +396,54 @@ export function SecretaryWorkspace({
     }
   };
 
-  const handleGenerateFormatted = () => {
-    const docText = formatFormalMinutes({
-      meetingNumber: minNumber,
-      meetingTitle: minTitle,
-      meetingDate: minDate,
-      meetingTime: minTime,
-      venue: minVenue,
-      attendeesList,
-      apologiesList,
-      openingPrayerBy,
-      agendaItems,
-      discussionNotes,
-      resolutions,
-      aob,
-      closingNote,
-      closingPrayerBy,
-      authoredByName: currentUser.displayName,
-    });
-    setFormattedDocument(docText);
-    setMinMsg('Formal minutes generated strictly from entered notes (no facts fabricated).');
+  const generateMinutesWithSava = useServerFn(generateSavaMinutes);
+  const [savaMinutesBusy, setSavaMinutesBusy] = useState(false);
+
+  const handleGenerateFormatted = async () => {
+    setMinErr('');
+    setMinMsg('');
+    const user = auth.currentUser;
+    if (!user) {
+      setMinErr('Your session has expired. Please sign in again.');
+      return;
+    }
+    setSavaMinutesBusy(true);
+    try {
+      const token = await user.getIdToken();
+      const result = await generateMinutesWithSava({
+        data: {
+          uid: user.uid,
+          minutes: {
+            meetingNumber: minNumber,
+            meetingTitle: minTitle,
+            meetingDate: minDate,
+            meetingTime: minTime,
+            venue: minVenue,
+            attendeesList,
+            apologiesList,
+            openingPrayerBy,
+            agendaItems,
+            discussionNotes,
+            resolutions,
+            aob,
+            closingNote,
+            closingPrayerBy,
+            authoredByName: currentUser.displayName,
+          },
+        },
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (result.error || !result.minutesText) {
+        setMinErr(result.error || 'SAVA could not generate the minutes. Please try again.');
+        return;
+      }
+      setFormattedDocument(result.minutesText);
+      setMinMsg('SAVA generated formal minutes from your entered notes. Please review before saving.');
+    } catch {
+      setMinErr('SAVA could not generate the minutes. Please try again.');
+    } finally {
+      setSavaMinutesBusy(false);
+    }
   };
 
   const filteredMinutes = useMemo(() => {
@@ -1347,11 +1375,12 @@ export function SecretaryWorkspace({
               <div className="flex flex-wrap items-center gap-2.5 pt-2">
                 <button
                   type="button"
-                  onClick={handleGenerateFormatted}
+                  disabled={savaMinutesBusy}
+                  onClick={() => void handleGenerateFormatted()}
                   className="inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[44px] rounded-lg border border-[#0E6B38] dark:border-[#6EE7A0] text-[#0E6B38] dark:text-[#6EE7A0] text-xs font-semibold hover:bg-[#F3F6F3] dark:hover:bg-[#1E3125] cursor-pointer"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
-                  Format Formal Minutes
+                  {savaMinutesBusy ? 'SAVA is writing…' : 'Generate Minutes with SAVA'}
                 </button>
                 <button
                   type="button"
